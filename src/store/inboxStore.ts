@@ -4,9 +4,10 @@ import {
   purgeStaleProcessedItems, retryInboxItem, type InboxItem, type InboxResult, type InboxResultComm, type InboxResultTask,
 } from '../lib/supabase';
 import {
-  parseInboxPayload, peekInboxTyp, validateAbrechnung, validateAenderungAbrechnung, validateAenderungAufgabe,
-  validateAenderungBase, validateAenderungKommunikation, validateAenderungKontakt, validateAenderungWissenseintrag,
-  validateAufgabe, validateKommunikation, validateKontakt, validateNotiz, validateWissenseintrag,
+  applyAbrechnungInvoiceFields, parseInboxPayload, peekInboxTyp, validateAbrechnung, validateAenderungAbrechnung,
+  validateAenderungAufgabe, validateAenderungBase, validateAenderungKommunikation, validateAenderungKontakt,
+  validateAenderungWissenseintrag, validateAufgabe, validateKommunikation, validateKontakt, validateNotiz,
+  validateWissenseintrag,
   type InboxAbrechnungPayload, type InboxAenderungPayload, type InboxAufgabePayload, type InboxKommunikationPayload,
   type InboxKontaktPayload, type InboxNotizPayload, type InboxWissenPayload,
 } from '../lib/inboxFormat';
@@ -746,9 +747,14 @@ async function applyAenderungKommunikation(project: Project, id: string, raw: Re
   };
 }
 
-/** Verknüpft eine bereits angelegte Abrechnung nachträglich mit einem Kommunikationseintrag (oder
- * entfernt die Verknüpfung) — anders als bei Aufgabe/Kommunikation ist das eine einzelne, einseitige
- * Verknüpfung (Abrechnung.commId), keine beidseitige Liste, daher kein sync*LinksFor*-Aufruf nötig. */
+/** Ändert eine bestehende Abrechnung: verknüpft sie nachträglich mit einem Kommunikationseintrag
+ * (oder entfernt die Verknüpfung — anders als bei Aufgabe/Kommunikation eine einzelne, einseitige
+ * Verknüpfung über Abrechnung.commId, keine beidseitige Liste, daher kein sync*LinksFor*-Aufruf
+ * nötig), und/oder trägt Rechnungsdatum und Belegnummer nach (z.B. sobald die Rechnung gestellt
+ * wurde). Lädt den Datensatz bewusst zweimal: einmal oben für Projektzugehörigkeit/commId, dann
+ * direkt vor dem eigentlichen Schreiben erneut (siehe unten) — zwischen beidem liegt durch den
+ * await bei der Kommunikationsauflösung ein Zeitpunkt, an dem ein anderer Lauf dieselbe
+ * Abrechnung bereits geändert haben könnte. */
 async function applyAenderungAbrechnung(project: Project, id: string, raw: Record<string, unknown>): Promise<ProcessResult> {
   const validated = validateAenderungAbrechnung(raw);
   if (!validated.ok) return { ok: false, error: validated.error };
@@ -759,23 +765,48 @@ async function applyAenderungAbrechnung(project: Project, id: string, raw: Recor
   const updated: Abrechnung = { ...abrechnung };
   let warnings: string[] = [];
   let verknuepfteKommunikation: InboxResultComm[] | undefined;
+  let changed = false;
 
   if (fields.kommunikation !== undefined) {
     const trimmed = fields.kommunikation.trim();
     if (!trimmed) {
+      if (updated.commId !== undefined) changed = true;
       updated.commId = undefined;
     } else {
       const data = await useDataStore.getState().ensureProjectData(project.id);
       const refs = resolveRefs(data.comms, [trimmed], 'K', 'Kommunikationseintrag');
       warnings = warnings.concat(refs.warnings);
       if (refs.matched[0]) {
+        if (updated.commId !== refs.matched[0].id) changed = true;
         updated.commId = refs.matched[0].id;
         verknuepfteKommunikation = [{ id: refs.matched[0].id, betreff: refs.matched[0].betreff || '', nr: refs.matched[0].nr }];
       }
     }
   }
 
-  await useDataStore.getState().saveAbrechnung(updated);
+  if (fields.rechnungsdatum !== undefined || fields.belegNr !== undefined) {
+    // Frischester Stand direkt vor der Entscheidung/dem Schreiben, ohne weiteren await dazwischen
+    // (siehe Kommentar oben) — das macht die nurOhneRechnungsdatum-Prüfung innerhalb dieses
+    // Verarbeitungslaufs atomar. Zwei Browser-Tabs, die gleichzeitig schreiben, bleiben wie beim
+    // Rest dieses Speicher-Modells (ein JSON-Blob pro Nutzer, siehe saveAbrechnung) ein Restrisiko.
+    const latest = useDataStore.getState().abrechnungen.find((a) => a.id === id && a.projectId === project.id);
+    if (!latest) return { ok: false, error: `Abrechnung mit id "${id}" in Projekt "${project.name}" nicht gefunden.` };
+
+    const patch = applyAbrechnungInvoiceFields(latest, fields);
+    updated.rechnungsdatum = patch.rechnungsdatum;
+    updated.belegNr = patch.belegNr;
+    if (patch.changed) changed = true;
+    // Ein Schutz-Treffer bricht NICHT den ganzen Aufruf ab — eine im selben Aufruf mitgegebene
+    // Kommunikationsverknüpfung (oben bereits in "updated"/"changed" berücksichtigt) wird trotzdem
+    // gespeichert. Die eindeutige Meldung läuft über "warnings": das lässt die Inbox-Zeile mit
+    // Status "warnung" (statt "verarbeitet") stehen, sodass ein Abgleich-Lauf übersprungene
+    // Einträge von echten No-ops unterscheiden kann.
+    if (patch.skippedReason) warnings = warnings.concat(patch.skippedReason);
+  }
+
+  if (changed) {
+    await useDataStore.getState().saveAbrechnung(updated);
+  }
 
   return {
     ok: true,
@@ -784,7 +815,9 @@ async function applyAenderungAbrechnung(project: Project, id: string, raw: Recor
     projectId: project.id,
     contacts: [],
     warnings,
-    message: `Abrechnung in ${project.name} geändert.`,
+    message: changed
+      ? `Abrechnung in ${project.name} geändert.`
+      : `Abrechnung in ${project.name} unverändert (übergebene Werte stimmten bereits oder wurden übersprungen).`,
     onOpen: () => openAuswertungInProject(project.id),
     verknuepfteKommunikation,
   };
