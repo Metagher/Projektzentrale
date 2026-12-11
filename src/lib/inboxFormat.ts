@@ -166,6 +166,19 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
+/** Prüft Format (YYYY-MM-DD) UND Kalendergültigkeit — z.B. "2026-02-30" ist formal passend, aber
+ * kein echtes Datum; new Date() rundet das sonst stillschweigend auf den 2. März. */
+function isValidCalendarDateString(value: string): boolean {
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const [, y, m, d] = match;
+  const year = Number(y);
+  const month = Number(m);
+  const day = Number(d);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 function validateEnum<T extends string>(value: unknown, allowed: readonly T[], field: string): ValidationResult<T | undefined> {
@@ -631,6 +644,58 @@ export interface AenderungAbrechnungFields {
    * eine bereits angelegte Abrechnung nachträglich verknüpft wird (siehe resolveRefs). Ein leerer
    * Text entfernt eine bestehende Verknüpfung. */
   kommunikation?: string;
+  /** Rechnungsdatum, YYYY-MM-DD — zum Nachtragen bei einer bereits angelegten Abrechnung. */
+  rechnungsdatum?: string;
+  /** Interne Beleg-/Rechnungsnummer. Bewusst als String behandelt (kein number-Feld), damit
+   * führende Nullen nicht verloren gehen. */
+  belegNr?: string;
+  /** Schutz für den Winweb-Abgleich: ist dies gesetzt, wird rechnungsdatum/belegNr nur
+   * gespeichert, wenn die Abrechnung zum Zeitpunkt des Schreibens noch KEIN Rechnungsdatum hat —
+   * siehe applyAenderungAbrechnung für die atomare Prüfung direkt vor dem Schreiben. Verhindert,
+   * dass ein bereits fakturierter Eintrag versehentlich erneut überschrieben wird. */
+  nurOhneRechnungsdatum?: boolean;
+}
+
+export interface AbrechnungInvoiceFieldsPatch {
+  rechnungsdatum?: string;
+  belegNr?: string;
+  /** true, wenn sich gegenüber "current" tatsächlich etwas ändert — nur dann muss geschrieben
+   * werden (Idempotenz: derselbe Aufruf mit bereits gespeicherten Werten löst keine Änderung aus). */
+  changed: boolean;
+  /** Gesetzt statt geschrieben zu werden, wenn "nurOhneRechnungsdatum" eine echte Änderung
+   * verhindert hat — eindeutig von einem reinen "unverändert" (changed: false ohne diesen Grund)
+   * zu unterscheiden. */
+  skippedReason?: string;
+}
+
+/**
+ * Reine Entscheidungsfunktion für das Nachtragen von Rechnungsdatum/Belegnummer einer bestehenden
+ * Abrechnung — bewusst ohne jeden Zugriff auf Store/Supabase, damit sie sich mit einfachen
+ * Testdaten durchspielen lässt. "current" muss der frischest mögliche Stand sein, den der Aufrufer
+ * unmittelbar vor dem eigentlichen Schreiben (ohne weiteren await dazwischen) gelesen hat — siehe
+ * applyAenderungAbrechnung in inboxStore.ts für die atomare Einbettung.
+ */
+export function applyAbrechnungInvoiceFields(
+  current: { rechnungsdatum?: string; belegNr?: string },
+  fields: Pick<AenderungAbrechnungFields, 'rechnungsdatum' | 'belegNr' | 'nurOhneRechnungsdatum'>,
+): AbrechnungInvoiceFieldsPatch {
+  const rechnungsdatumUnveraendert = fields.rechnungsdatum === undefined || fields.rechnungsdatum === current.rechnungsdatum;
+  const belegNrUnveraendert = fields.belegNr === undefined || fields.belegNr === current.belegNr;
+
+  if (fields.nurOhneRechnungsdatum && current.rechnungsdatum && !(rechnungsdatumUnveraendert && belegNrUnveraendert)) {
+    return {
+      rechnungsdatum: current.rechnungsdatum,
+      belegNr: current.belegNr,
+      changed: false,
+      skippedReason: `Übersprungen: Rechnungsdatum ist bereits gesetzt (${current.rechnungsdatum}) — "nurOhneRechnungsdatum" verhindert das Überschreiben.`,
+    };
+  }
+
+  return {
+    rechnungsdatum: fields.rechnungsdatum !== undefined ? fields.rechnungsdatum : current.rechnungsdatum,
+    belegNr: fields.belegNr !== undefined ? fields.belegNr : current.belegNr,
+    changed: !rechnungsdatumUnveraendert || !belegNrUnveraendert,
+  };
 }
 
 export function validateAenderungAbrechnung(raw: Record<string, unknown>): ValidationResult<AenderungAbrechnungFields> {
@@ -638,6 +703,20 @@ export function validateAenderungAbrechnung(raw: Record<string, unknown>): Valid
   if ('kommunikation' in raw) {
     if (typeof raw.kommunikation !== 'string') return { ok: false, error: '"kommunikation" muss ein Text sein.' };
     out.kommunikation = raw.kommunikation;
+  }
+  if ('rechnungsdatum' in raw) {
+    if (typeof raw.rechnungsdatum !== 'string' || !isValidCalendarDateString(raw.rechnungsdatum)) {
+      return { ok: false, error: '"rechnungsdatum" muss ein gültiges Kalenderdatum im Format YYYY-MM-DD sein.' };
+    }
+    out.rechnungsdatum = raw.rechnungsdatum;
+  }
+  if ('belegNr' in raw) {
+    if (typeof raw.belegNr !== 'string' || !raw.belegNr.trim()) return { ok: false, error: '"belegNr" darf nicht leer sein.' };
+    out.belegNr = raw.belegNr.trim();
+  }
+  if ('nurOhneRechnungsdatum' in raw) {
+    if (typeof raw.nurOhneRechnungsdatum !== 'boolean') return { ok: false, error: '"nurOhneRechnungsdatum" muss true oder false sein.' };
+    out.nurOhneRechnungsdatum = raw.nurOhneRechnungsdatum;
   }
   return { ok: true, value: out };
 }
